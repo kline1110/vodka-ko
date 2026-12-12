@@ -1,0 +1,2 @@
+*.bin binary
+*.rs text eol=lf
