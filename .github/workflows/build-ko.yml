@@ -1,0 +1,109 @@
+name: VODKA 한글 F10 메뉴 빌드
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'VODKA 버전 태그 (비우면 최신 정식 릴리즈, 예: v0.6.3)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ko
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: 버전 확인
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = "$env:INPUT_TAG".Trim()
+          if (-not $tag) { $tag = gh release view --repo skuza-oss/vodka --json tagName -q .tagName }
+          if (-not $tag) { throw 'VODKA 최신 릴리즈를 찾지 못했습니다.' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          gh release view "ko-$tag" --repo $env:GITHUB_REPOSITORY *> $null
+          $have = ($LASTEXITCODE -eq 0)
+          $skip = $false
+          "have=$($have.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "skip=$($skip.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "VODKA $tag, 이미 빌드됨: $have, 건너뜀: $skip"
+          $global:LASTEXITCODE = 0
+
+      - name: 이 저장소 (패치 파일)
+        if: steps.ver.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          path: ko
+          persist-credentials: false
+
+      - name: VODKA 소스 받기
+        if: steps.ver.outputs.skip != 'true'
+        run: git clone --depth 1 --branch "${{ steps.ver.outputs.tag }}" https://github.com/skuza-oss/vodka.git src
+
+      - name: 한글 패치 적용
+        if: steps.ver.outputs.skip != 'true'
+        run: python ko/patch/apply_ko.py src
+
+      - name: Rust 준비
+        if: steps.ver.outputs.skip != 'true'
+        working-directory: src
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --target x86_64-pc-windows-msvc -c rustfmt -c clippy
+          rustup show
+
+      - name: Cargo 캐시
+        if: steps.ver.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ hashFiles('src/Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: vodka.exe 빌드 (한글)
+        if: steps.ver.outputs.skip != 'true'
+        working-directory: src
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object { [version]($_.Directory.Parent.Name) } -Descending | Select-Object -First 1
+          if ($dxc) { $env:DXC = $dxc.FullName; Write-Host "DXC: $env:DXC" }
+          $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+          $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+          $env:VODKA_BUILD_ID = 'ko-${{ steps.ver.outputs.tag }}'
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw "cargo build 실패 ($LASTEXITCODE)" }
+
+      - name: 릴리즈 올리기
+        if: steps.ver.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.ver.outputs.tag }}'
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item src\target\x86_64-pc-windows-msvc\release\vodka.exe out\vodka_ko_core.exe
+          $id = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('out\vodka_ko_core.exe'))
+          if ($id -notmatch [regex]::Escape("VODKA-BUILD-ID:ko-$tag;")) { throw '빌드 ID가 없습니다.' }
+          Compress-Archive -Path out\vodka_ko_core.exe -DestinationPath "out\vodka_ko_core-$tag.zip" -Force
+          $notes = "VODKA $tag 의 F10 메뉴 한글판 실행 파일 (vodka_ko_core.exe).`n게임 폴더(vodka.exe 옆)에 넣고 vodka_ko.exe로 실행하세요.`n원본: https://github.com/skuza-oss/vodka/releases/tag/$tag"
+          if ('${{ steps.ver.outputs.have }}' -eq 'true') {
+            gh release upload "ko-$tag" out\vodka_ko_core.exe "out\vodka_ko_core-$tag.zip" --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create "ko-$tag" out\vodka_ko_core.exe "out\vodka_ko_core-$tag.zip" --repo $env:GITHUB_REPOSITORY --title "VODKA $tag 한글 F10 메뉴" --notes $notes
+          }
+          if ($LASTEXITCODE) { throw "릴리즈 올리기 실패 ($LASTEXITCODE)" }
