@@ -35,6 +35,12 @@ def main():
     if len(sys.argv) != 2:
         fail("usage: apply_ko.py <vodka source root>")
     root = sys.argv[1]
+    if os.path.isfile(os.path.join(root, "crates", "larp-overlay", "src", "text.rs")):
+        sys.path.insert(0, os.path.join(HERE, "v8"))
+        import apply_overlay
+        apply_overlay.apply(root)
+        print("apply_ko: done (0.8+ overlay)")
+        return
     gpu = os.path.join(root, "crates", "larp-gpu", "src")
     overlay = os.path.join(gpu, "overlay.rs")
     menu = os.path.join(root, "crates", "larp-hle", "src", "settings", "menu.rs")
@@ -103,5 +109,6 @@ def main():
         return t
     edit(menu, patch_menu)
     print("apply_ko: done")
+
 
 main()
